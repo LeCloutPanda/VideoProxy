@@ -12,7 +12,7 @@ using System.Collections.Generic;
 
 public class VideoProxy : ResoniteMod
 {
-    public const string VersionString = "1.4.0";
+    public const string VersionString = "1.5.0";
 
     public enum Resolution
     {

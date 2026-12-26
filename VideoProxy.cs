@@ -1,18 +1,22 @@
 ﻿using FrooxEngine.UIX;
 using FrooxEngine;
+using FrooxEngine.Store;
 using HarmonyLib;
 using ResoniteModLoader;
 using System;
+using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using Elements.Core;
 using SkyFrost.Base;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using System.Collections.Generic;
 
 public class VideoProxy : ResoniteMod
 {
-    public const string VersionString = "1.5.0";
+    public const string VersionString = "1.6.0";
 
     public enum Resolution
     {
@@ -40,18 +44,17 @@ public class VideoProxy : ResoniteMod
     private const string AustraliaServer = "https://ntau1.sveken.com";
     private const string NorthAmericaServer = "https://ntna1.sveken.com";
 
-    // ConnectTimeout only covers reaching the server. Timeout covers the whole request, and is
-    // longer because the server can take a while to look a video up once it has been reached.
-    private static readonly HttpClient client = new HttpClient(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(5) })
-    {
-        Timeout = TimeSpan.FromSeconds(60)
-    };
+    private static readonly TimeSpan LookupTimeout = TimeSpan.FromSeconds(60);
+
+    private static readonly TimeSpan AudioDownloadTimeout = TimeSpan.FromMinutes(10);
 
     public static ModConfiguration config;
     [AutoRegisterConfigKey] private static ModConfigurationKey<bool> ENABLED = new ModConfigurationKey<bool>("enabledToggle", "Generate option to use VideoProxy when importing a video", () => true);
     [AutoRegisterConfigKey] private static ModConfigurationKey<ProxyLocation> PROXY_LOCATION = new ModConfigurationKey<ProxyLocation>("serverRegion", "Proxy Server Region", () => ProxyLocation.NorthAmerica);
-    [AutoRegisterConfigKey] private static ModConfigurationKey<string> PROXY_URI = new ModConfigurationKey<string>("serverAddress", "Proxy Server address(Used when ServerRegion is set to CUSTOM)", () => "http://127.0.0.1:8080/");
-    [AutoRegisterConfigKey] private static ModConfigurationKey<bool> FALLBACK = new ModConfigurationKey<bool>("fallbackToggle", "Use the public proxy servers if the CUSTOM server can't be reached", () => true);
+    [AutoRegisterConfigKey] private static ModConfigurationKey<string> PROXY_URI = new ModConfigurationKey<string>("serverAddress", "Proxy Server address(Used when the Proxy or Fallback Server Region is set to CUSTOM)", () => "http://127.0.0.1:8080/");
+    [AutoRegisterConfigKey] private static ModConfigurationKey<bool> FALLBACK = new ModConfigurationKey<bool>("fallbackToggle", "Use the fallback server if the proxy server can't be reached", () => true);
+    [AutoRegisterConfigKey] private static ModConfigurationKey<ProxyLocation> FALLBACK_LOCATION = new ModConfigurationKey<ProxyLocation>("fallbackRegion", "Fallback Server Region", () => ProxyLocation.Australia);
+    [AutoRegisterConfigKey] private static ModConfigurationKey<int> FALLBACK_DELAY = new ModConfigurationKey<int>("fallbackDelay", "Fallback delay: seconds to keep trying to connect to a server before giving up on it (1-600)", () => 30, valueValidator: seconds => seconds >= 1 && seconds <= 600);
     [AutoRegisterConfigKey] private static ModConfigurationKey<Resolution> RESOLUTION = new ModConfigurationKey<Resolution>("resolutionPreset", "Quality Preset: <color=yellow>⚠</color> QBest will load the best quality it can so be careful when using this setting <color=yellow>⚠</color>", () => Resolution.Q720P);
     [AutoRegisterConfigKey] private static ModConfigurationKey<bool> FORCED = new ModConfigurationKey<bool>("forceCodecToggle", "Force h264 Codec: <color=yellow>⚠</color> Force h264 Codec only works for quality levels Q480P, Q720P, Q1080P <color=yellow>⚠</color>", () => false);
 
@@ -72,32 +75,45 @@ public class VideoProxy : ResoniteMod
         {
             if (config.GetValue(ENABLED))
             {
-
-                UIBuilder uIBuilder = ui;
-                LocaleString text = "Nicetube proxy <sup>(Video Proxy Mod)</sup>";
-                Button proxyButton1 = uIBuilder.Button(in text);
-                proxyButton1.LocalPressed += (IButton button, ButtonEventData eventData) =>
-                {
-                    proxyButton1.Slot.Parent.GetComponentsInChildren<Button>().ForEach(button => button.Enabled = false);
-                    proxyButton1.LabelText = "Importing...";
-
-                    try
-                    {
-                        TryImport(__instance, proxyButton1);
-                    }
-                    catch (Exception ex)
-                    {
-                        proxyButton1.LabelText = $"<alpha=red>Failed to import video. Check logs.";
-                        Error(ex);
-                    }
-                };
+                AddImportButton(__instance, ui, "Nicetube proxy <sup>(Video Proxy Mod)</sup>", audio: false);
+                AddImportButton(__instance, ui, "Nicetube audio <sup>(Video Proxy Mod)</sup>", audio: true);
             }
         }
 
-        private static void TryImport(VideoImportDialog __instance, Button proxyButton)
+        private static void AddImportButton(VideoImportDialog __instance, UIBuilder ui, LocaleString text, bool audio)
+        {
+            Button proxyButton = ui.Button(in text);
+            proxyButton.LocalPressed += (IButton button, ButtonEventData eventData) =>
+            {
+                proxyButton.Slot.Parent.GetComponentsInChildren<Button>().ForEach(button => button.Enabled = false);
+                proxyButton.LabelText = "Importing...";
+
+                try
+                {
+                    TryImport(__instance, proxyButton, audio);
+                }
+                catch (Exception ex)
+                {
+                    proxyButton.LabelText = $"<color=red>Failed to import. Check logs.";
+                    Error(ex);
+                }
+            };
+        }
+
+        private static void TryImport(VideoImportDialog __instance, Button proxyButton, bool audio)
         {
             float3 b = float3.Zero;
             float num = __instance.LocalUserRoot?.GlobalScale ?? 1f;
+
+            Slot dialog = __instance.Slot;
+            CancellationTokenSource cancel = new CancellationTokenSource();
+            Action<IDestroyable> onDialogDestroyed = _ => cancel.Cancel();
+            dialog.Destroyed += onDialogDestroyed;
+            Action closeDialog = () =>
+            {
+                dialog.Destroyed -= onDialogDestroyed;
+                dialog.Destroy();
+            };
 
             __instance.Paths.ForEach((item) =>
             {
@@ -109,11 +125,11 @@ public class VideoProxy : ResoniteMod
                 slot.GlobalScale = num * a;
                 a = __instance.Slot.Right;
                 b += a;
-                UniversalImporter.UndoableImport(slot, async () => await CustomImportAsync(__instance.Slot, slot, item, proxyButton));
+                UniversalImporter.UndoableImport(slot, async () => await CustomImportAsync(closeDialog, slot, item, proxyButton, audio, cancel.Token));
             });
         }
 
-        private static async Task<Result> CustomImportAsync(Slot __instance, Slot slot, ImportItem item, Button proxyButton)
+        private static async Task<Result> CustomImportAsync(Action closeDialog, Slot slot, ImportItem item, Button proxyButton, bool audio, CancellationToken cancel)
         {
             try
             {
@@ -128,22 +144,38 @@ public class VideoProxy : ResoniteMod
                 HttpResponseMessage response = null;
                 string content = null;
 
-                foreach (string server in GetServers())
+                TimeSpan connectTimeout = TimeSpan.FromSeconds(config.GetValue(FALLBACK_DELAY));
+
+                using HttpClient client = new HttpClient(new SocketsHttpHandler { ConnectTimeout = connectTimeout, ConnectCallback = (context, timeout) => ConnectWithRetry(context, timeout, cancel) })
                 {
+                    Timeout = Timeout.InfiniteTimeSpan
+                };
+
+                List<ProxyLocation> locations = GetLocations();
+                foreach (ProxyLocation location in locations)
+                {
+                    string server = GetServer(location);
+                    if (location != locations[0] && proxyButton != null && !proxyButton.IsRemoved)
+                        proxyButton.LabelText = $"<color=red>Falling back to {GetDisplayName(location)} server</color>\n<color=white>Importing...</color>";
+
+                    using CancellationTokenSource requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+                    requestTimeout.CancelAfter(connectTimeout + LookupTimeout);
                     try
                     {
-                        Uri requestUri = BuildRequestUri(server, id);
+                        Uri requestUri = BuildRequestUri(server, audio ? "oggvorbis" : GetQuality(), id);
                         Msg($"Attempting to fetch URL: {requestUri}");
 
-                        response = await client.GetAsync(requestUri);
+                        response = await client.GetAsync(requestUri, requestTimeout.Token);
                         content = await response.Content.ReadAsStringAsync();
                         break;
                     }
-                    catch (Exception ex)
+                    catch (Exception ex) when (IsConnectFailure(ex, requestTimeout.Token))
                     {
-                        // No usable reply from this server, so move on to the next one if there is one.
-                        response = null;
                         Warn($"Unable to connect to proxy server {server}: {ex.Message}");
+                    }
+                    catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+                    {
+                        return Fail(proxyButton, "Proxy server took too long to respond");
                     }
                 }
 
@@ -154,14 +186,30 @@ public class VideoProxy : ResoniteMod
 
                 Uri uri = new Uri(content);
                 Msg($"Successfully fetched video URL: {uri}");
-                VideoPlayerInterface videoInterface = await slot.SpawnEntity<VideoPlayerInterface, LegacyVideoPlayer>(FavoriteEntity.VideoPlayer);
-                videoInterface.InitializeEntity(item.itemName);
-                slot = videoInterface.Slot.GetObjectRoot();
-                videoInterface.SetSource(uri, true);
-                slot.Name = $"Video Proxy: {uri}";
 
-                __instance?.Destroy();
+                if (audio)
+                {
+                    if (!uri.LocalPath.EndsWith(".ogg", StringComparison.OrdinalIgnoreCase))
+                        return Fail(proxyButton, "Proxy server doesn't support audio");
+
+                    Uri localUri = await DownloadAudio(client, uri, slot.Engine.LocalDB, cancel);
+                    cancel.ThrowIfCancellationRequested();
+                    await SpawnAudio(slot, uri, localUri);
+                }
+                else
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    await SpawnVideo(slot, uri, item.itemName);
+                }
+
+                closeDialog();
                 return Result.Success();
+            }
+            catch (Exception) when (cancel.IsCancellationRequested)
+            {
+                Msg($"Import cancelled: {item.filePath}");
+                slot.Destroy();
+                return Result.Failure("Import cancelled");
             }
             catch (Exception ex)
             {
@@ -169,39 +217,112 @@ public class VideoProxy : ResoniteMod
             }
         }
 
-        // Servers to try, in order.
-        private static List<string> GetServers()
+        private static async Task SpawnVideo(Slot slot, Uri uri, string name)
         {
-            List<string> servers = new List<string>();
-
-            switch (config.GetValue(PROXY_LOCATION))
-            {
-                case ProxyLocation.Australia:
-                    servers.Add(AustraliaServer);
-                    break;
-
-                case ProxyLocation.NorthAmerica:
-                    servers.Add(NorthAmericaServer);
-                    break;
-
-                default:
-                case ProxyLocation.CUSTOM:
-                    servers.Add(config.GetValue(PROXY_URI)?.Trim() ?? "");
-                    if (config.GetValue(FALLBACK))
-                    {
-                        servers.Add(NorthAmericaServer);
-                        servers.Add(AustraliaServer);
-                    }
-                    break;
-            }
-
-            return servers;
+            VideoPlayerInterface videoInterface = await slot.SpawnEntity<VideoPlayerInterface, LegacyVideoPlayer>(FavoriteEntity.VideoPlayer);
+            videoInterface.InitializeEntity(name);
+            videoInterface.SetSource(uri, true);
+            videoInterface.Slot.GetObjectRoot().Name = $"Video Proxy: {uri}";
         }
 
-        private static Uri BuildRequestUri(string server, string id)
+        private static async Task SpawnAudio(Slot slot, Uri uri, Uri localUri)
+        {
+            string name = Path.GetFileName(uri.LocalPath);
+            AudioPlayerInterface audioInterface = await slot.SpawnEntity<AudioPlayerInterface, LegacyAudioPlayer>(FavoriteEntity.AudioPlayer);
+            audioInterface.InitializeEntity(name);
+            audioInterface.SetSource(localUri);
+            audioInterface.SetType(AudioTypeGroup.Multimedia, spatialize: true, doppler: 1f);
+            audioInterface.Slot.GetObjectRoot().Name = $"Video Proxy: {name}";
+        }
+
+        private static async Task<Uri> DownloadAudio(HttpClient client, Uri uri, LocalDB localDB, CancellationToken cancel)
+        {
+            string path = localDB.GetTempFilePath("ogg");
+            using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            timeout.CancelAfter(AudioDownloadTimeout);
+            try
+            {
+                using (System.IO.Stream download = await client.GetStreamAsync(uri, timeout.Token))
+                using (FileStream file = File.Create(path))
+                    await download.CopyToAsync(file, timeout.Token);
+
+                return await localDB.ImportLocalAssetAsync(path, LocalDB.ImportLocation.Move);
+            }
+            catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+            {
+                throw new TimeoutException("Timed out downloading audio");
+            }
+            finally
+            {
+                File.Delete(path);
+            }
+        }
+
+        private static async ValueTask<System.IO.Stream> ConnectWithRetry(SocketsHttpConnectionContext context, CancellationToken connectTimeout, CancellationToken cancel)
+        {
+            using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(connectTimeout, cancel);
+            while (true)
+            {
+                Socket socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                try
+                {
+                    await socket.ConnectAsync(context.DnsEndPoint, stop.Token);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch (Exception ex)
+                {
+                    socket.Dispose();
+                    if (ex is not SocketException) throw;
+                }
+
+                await Task.Delay(TimeSpan.FromSeconds(1), stop.Token);
+            }
+        }
+
+        private static bool IsConnectFailure(Exception ex, CancellationToken requestTimeout)
+        {
+            if (ex is OperationCanceledException) return !requestTimeout.IsCancellationRequested;
+
+            return ex is HttpRequestException
+            {
+                HttpRequestError: HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError or HttpRequestError.SecureConnectionError
+            };
+        }
+
+        private static List<ProxyLocation> GetLocations()
+        {
+            ProxyLocation primary = config.GetValue(PROXY_LOCATION);
+            ProxyLocation fallback = config.GetValue(FALLBACK_LOCATION);
+
+            List<ProxyLocation> locations = new List<ProxyLocation> { primary };
+            if (config.GetValue(FALLBACK) && fallback != primary) locations.Add(fallback);
+            return locations;
+        }
+
+        private static string GetDisplayName(ProxyLocation location)
+        {
+            switch (location)
+            {
+                case ProxyLocation.NorthAmerica: return "North America";
+                case ProxyLocation.CUSTOM: return "custom";
+                default: return location.ToString();
+            }
+        }
+
+        private static string GetServer(ProxyLocation location)
+        {
+            switch (location)
+            {
+                case ProxyLocation.Australia: return AustraliaServer;
+                case ProxyLocation.NorthAmerica: return NorthAmericaServer;
+                default: return config.GetValue(PROXY_URI)?.Trim() ?? "";
+            }
+        }
+
+        private static Uri BuildRequestUri(string server, string format, string id)
         {
             UriBuilder builder = new UriBuilder(server);
-            builder.Path = string.Join("/", "reso", GetQuality(), id);
+            builder.Path = string.Join("/", "reso", format, id);
             return builder.Uri;
         }
 
@@ -221,12 +342,10 @@ public class VideoProxy : ResoniteMod
             }
         }
 
-        // Logs the error, shows it on the button and re-enables the dialog so the import can be retried.
         private static Result Fail(Button proxyButton, string error)
         {
             Error(error);
 
-            // The dialog may already be gone, e.g. if another video in the same import succeeded.
             if (proxyButton != null && !proxyButton.IsRemoved)
             {
                 proxyButton.LabelText = $"<color=red>{error}</color>";

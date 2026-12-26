@@ -13,6 +13,9 @@ Simply paste the Youtube link into the game like normal, the dialog box will now
 
 By default the quality is set to 720P using VP9 codec which is a noticable upgrade already to the default 360p. Higher qualities may take additional time for everyone in the world to load. 
 
+### Importing audio only
+The ```Nicetube audio``` button in the same dialog imports just the audio as an Ogg Vorbis file. The file is downloaded and stored as a local asset, so it is saved with your world or item and keeps working after the server deletes its copy. Custom servers need a version of nicetube that supports ``oggvorbis``.
+
 ### Background
 The Mod constructs a http request to ``example.com/reso/Quality-setting/YoutubeID.``
 Then returns the completed video on ``example.com/Videos/youtubeID/Quality/filename.webm``
@@ -29,6 +32,9 @@ There is also a force H264 option available for 360, 480, 720, 1080. This will f
 
 ## Proxy server
 By default the mod will use a North American based server, There is also a preset option for an AU based one. 
+
+### Fallback server
+If the mod can't connect to your chosen server it will try the fallback server instead. It does not fall back if the server was reached but returned an error or was slow to respond. In the mod settings you can turn this off, choose the fallback server (Australia by default) and set the fallback delay, which is how long to keep trying to connect before switching (30 seconds by default).
 
 ### Custom Proxy Server
 You can also host your own server. Information is available on the [nicetube repo here](https://github.com/sveken/nicetube) **Note:** The server will need to be public facing if you want none local users to be able to load the videos.

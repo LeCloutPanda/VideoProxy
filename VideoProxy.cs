@@ -16,7 +16,7 @@ using System.Collections.Generic;
 
 public class VideoProxy : ResoniteMod
 {
-    public const string VersionString = "1.6.0";
+    public const string VersionString = "1.6.1";
 
     public enum Resolution
     {
@@ -44,7 +44,8 @@ public class VideoProxy : ResoniteMod
     private const string AustraliaServer = "https://ntau1.sveken.com";
     private const string NorthAmericaServer = "https://ntna1.sveken.com";
 
-    private static readonly TimeSpan LookupTimeout = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan LookupTimeout = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan CheckInterval = TimeSpan.FromSeconds(5);
 
     private static readonly TimeSpan AudioDownloadTimeout = TimeSpan.FromMinutes(10);
 
@@ -52,9 +53,9 @@ public class VideoProxy : ResoniteMod
     [AutoRegisterConfigKey] private static ModConfigurationKey<bool> ENABLED = new ModConfigurationKey<bool>("enabledToggle", "Generate option to use VideoProxy when importing a video", () => true);
     [AutoRegisterConfigKey] private static ModConfigurationKey<ProxyLocation> PROXY_LOCATION = new ModConfigurationKey<ProxyLocation>("serverRegion", "Proxy Server Region", () => ProxyLocation.NorthAmerica);
     [AutoRegisterConfigKey] private static ModConfigurationKey<string> PROXY_URI = new ModConfigurationKey<string>("serverAddress", "Proxy Server address(Used when the Proxy or Fallback Server Region is set to CUSTOM)", () => "http://127.0.0.1:8080/");
-    [AutoRegisterConfigKey] private static ModConfigurationKey<bool> FALLBACK = new ModConfigurationKey<bool>("fallbackToggle", "Use the fallback server if the proxy server can't be reached", () => true);
+    [AutoRegisterConfigKey] private static ModConfigurationKey<bool> FALLBACK = new ModConfigurationKey<bool>("fallbackToggle", "Use the fallback server if the proxy server can't be reached or fails", () => true);
     [AutoRegisterConfigKey] private static ModConfigurationKey<ProxyLocation> FALLBACK_LOCATION = new ModConfigurationKey<ProxyLocation>("fallbackRegion", "Fallback Server Region", () => ProxyLocation.Australia);
-    [AutoRegisterConfigKey] private static ModConfigurationKey<int> FALLBACK_DELAY = new ModConfigurationKey<int>("fallbackDelay", "Fallback delay: seconds to keep trying to connect to a server before giving up on it (1-600)", () => 30, valueValidator: seconds => seconds >= 1 && seconds <= 600);
+    [AutoRegisterConfigKey] private static ModConfigurationKey<int> FALLBACK_DELAY = new ModConfigurationKey<int>("fallbackDelay", "Fallback delay: seconds to wait for a server to respond before giving up on it (1-600)", () => 30, valueValidator: seconds => seconds >= 1 && seconds <= 600);
     [AutoRegisterConfigKey] private static ModConfigurationKey<Resolution> RESOLUTION = new ModConfigurationKey<Resolution>("resolutionPreset", "Quality Preset: <color=yellow>⚠</color> QBest will load the best quality it can so be careful when using this setting <color=yellow>⚠</color>", () => Resolution.Q720P);
     [AutoRegisterConfigKey] private static ModConfigurationKey<bool> FORCED = new ModConfigurationKey<bool>("forceCodecToggle", "Force h264 Codec: <color=yellow>⚠</color> Force h264 Codec only works for quality levels Q480P, Q720P, Q1080P <color=yellow>⚠</color>", () => false);
 
@@ -141,8 +142,9 @@ public class VideoProxy : ResoniteMod
                 string id = match.Groups[3].Value;
                 Msg($"Found video id: {id}");
 
-                HttpResponseMessage response = null;
-                string content = null;
+                Uri uri = null;
+                Uri localUri = null;
+                string error = null;
 
                 TimeSpan connectTimeout = TimeSpan.FromSeconds(config.GetValue(FALLBACK_DELAY));
 
@@ -158,49 +160,32 @@ public class VideoProxy : ResoniteMod
                     if (location != locations[0] && proxyButton != null && !proxyButton.IsRemoved)
                         proxyButton.LabelText = $"<color=red>Falling back to {GetDisplayName(location)} server</color>\n<color=white>Importing...</color>";
 
-                    using CancellationTokenSource requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-                    requestTimeout.CancelAfter(connectTimeout + LookupTimeout);
                     try
                     {
+                        await CheckServer(client, server, connectTimeout, cancel);
+
                         Uri requestUri = BuildRequestUri(server, audio ? "oggvorbis" : GetQuality(), id);
                         Msg($"Attempting to fetch URL: {requestUri}");
 
-                        response = await client.GetAsync(requestUri, requestTimeout.Token);
-                        content = await response.Content.ReadAsStringAsync();
+                        Uri result = await FetchUri(client, server, requestUri, audio, connectTimeout, cancel);
+                        Msg($"Successfully fetched video URL: {result}");
+
+                        if (audio) localUri = await DownloadAudio(client, result, slot.Engine.LocalDB, cancel);
+                        uri = result;
                         break;
                     }
-                    catch (Exception ex) when (IsConnectFailure(ex, requestTimeout.Token))
+                    catch (Exception ex) when (!cancel.IsCancellationRequested)
                     {
-                        Warn($"Unable to connect to proxy server {server}: {ex.Message}");
-                    }
-                    catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
-                    {
-                        return Fail(proxyButton, "Proxy server took too long to respond");
+                        error = ex.Message;
+                        Warn($"Proxy server {server} failed: {error}");
                     }
                 }
 
-                if (response == null) return Fail(proxyButton, "Unable to connect to proxy server");
+                if (uri == null) return Fail(proxyButton, error);
 
-                if (content.ToLower().StartsWith("error:") || !response.IsSuccessStatusCode)
-                    return Fail(proxyButton, $"Failed fetching video URL: ({response.StatusCode}) {content}");
-
-                Uri uri = new Uri(content);
-                Msg($"Successfully fetched video URL: {uri}");
-
-                if (audio)
-                {
-                    if (!uri.LocalPath.EndsWith(".ogg", StringComparison.OrdinalIgnoreCase))
-                        return Fail(proxyButton, "Proxy server doesn't support audio");
-
-                    Uri localUri = await DownloadAudio(client, uri, slot.Engine.LocalDB, cancel);
-                    cancel.ThrowIfCancellationRequested();
-                    await SpawnAudio(slot, uri, localUri);
-                }
-                else
-                {
-                    cancel.ThrowIfCancellationRequested();
-                    await SpawnVideo(slot, uri, item.itemName);
-                }
+                cancel.ThrowIfCancellationRequested();
+                if (audio) await SpawnAudio(slot, uri, localUri);
+                else await SpawnVideo(slot, uri, item.itemName);
 
                 closeDialog();
                 return Result.Success();
@@ -279,14 +264,64 @@ public class VideoProxy : ResoniteMod
             }
         }
 
-        private static bool IsConnectFailure(Exception ex, CancellationToken requestTimeout)
+        private static async Task CheckServer(HttpClient client, string server, TimeSpan timeout, CancellationToken cancel)
         {
-            if (ex is OperationCanceledException) return !requestTimeout.IsCancellationRequested;
-
-            return ex is HttpRequestException
+            using CancellationTokenSource checkTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            checkTimeout.CancelAfter(timeout);
+            try
             {
-                HttpRequestError: HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError or HttpRequestError.SecureConnectionError
-            };
+                using HttpResponseMessage response = await client.GetAsync(new UriBuilder(server).Uri, HttpCompletionOption.ResponseHeadersRead, checkTimeout.Token);
+            }
+            catch (Exception ex) when (!cancel.IsCancellationRequested)
+            {
+                throw new HttpRequestException("Proxy server isn't responding", ex);
+            }
+        }
+
+        private static async Task WatchServer(HttpClient client, string server, TimeSpan timeout, CancellationToken cancel)
+        {
+            while (true)
+            {
+                await Task.Delay(CheckInterval, cancel);
+                await CheckServer(client, server, timeout, cancel);
+            }
+        }
+
+        private static async Task<Uri> FetchUri(HttpClient client, string server, Uri requestUri, bool audio, TimeSpan checkTimeout, CancellationToken cancel)
+        {
+            using CancellationTokenSource requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            requestTimeout.CancelAfter(LookupTimeout);
+            try
+            {
+                Task<HttpResponseMessage> request = client.GetAsync(requestUri, requestTimeout.Token);
+                await await Task.WhenAny(request, WatchServer(client, server, checkTimeout, requestTimeout.Token));
+
+                using HttpResponseMessage response = await request;
+                string content = await response.Content.ReadAsStringAsync();
+
+                if (content.StartsWith("error:", StringComparison.OrdinalIgnoreCase) || !response.IsSuccessStatusCode)
+                    throw new HttpRequestException($"Failed fetching video URL: ({response.StatusCode}) {content}");
+
+                if (!Uri.TryCreate(content, UriKind.Absolute, out Uri uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+                    throw new HttpRequestException("Proxy server sent an invalid reply");
+
+                if (audio && !uri.LocalPath.EndsWith(".ogg", StringComparison.OrdinalIgnoreCase))
+                    throw new HttpRequestException("Proxy server doesn't support audio");
+
+                return uri;
+            }
+            catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+            {
+                throw new TimeoutException(requestTimeout.IsCancellationRequested ? "Proxy server took too long to respond" : "Unable to connect to proxy server");
+            }
+            catch (HttpRequestException ex) when (ex.HttpRequestError == HttpRequestError.ConnectionError && !cancel.IsCancellationRequested)
+            {
+                throw new HttpRequestException("Unable to connect to proxy server", ex);
+            }
+            finally
+            {
+                requestTimeout.Cancel();
+            }
         }
 
         private static List<ProxyLocation> GetLocations()

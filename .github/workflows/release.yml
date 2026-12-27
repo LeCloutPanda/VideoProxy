@@ -1,0 +1,52 @@
+name: Release
+
+# Uses the version in VideoProxy.cs and the commit description to build a release
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read version from VideoProxy.cs
+        id: version
+        run: |
+          version=v$(grep -oP 'VersionString = "\K\d+\.\d+\.\d+(?=")' VideoProxy.cs)
+          if gh release view "$version" > /dev/null 2>&1; then
+            echo "$version is already released, so there is nothing to do."
+            exit 0
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-dotnet@v6
+        if: steps.version.outputs.version
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Download reference DLLs
+        if: steps.version.outputs.version
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/gamelibs.zip" https://www.nuget.org/api/v2/package/Resonite.GameLibs
+          unzip -qj "$RUNNER_TEMP/gamelibs.zip" '*.dll' -d "$RUNNER_TEMP/game"
+          gh release download --repo resonite-modding-group/ResoniteModLoader --pattern ResoniteModLoader.dll --dir "$RUNNER_TEMP/game/Libraries"
+          gh release download --repo resonite-modding-group/ResoniteModLoader --pattern 0Harmony.dll --dir "$RUNNER_TEMP/game/rml_libs"
+
+      - name: Build
+        if: steps.version.outputs.version
+        run: dotnet build VideoProxy.csproj -c Release -o out -p:GamePath="$RUNNER_TEMP/game/" -p:CopyToMods=false
+
+      - name: Create release
+        if: steps.version.outputs.version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git log -1 --format=%b | sed '/^Co-authored-by:/Id' > "$RUNNER_TEMP/notes.md"
+          gh release create "$VERSION" out/VideoProxy.dll --target "$GITHUB_SHA" --title "$VERSION" --notes-file "$RUNNER_TEMP/notes.md"

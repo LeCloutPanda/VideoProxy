@@ -34,7 +34,7 @@ There is also a force H264 option available for 360, 480, 720, 1080. This will f
 By default the mod will use a North American based server, There is also a preset option for an AU based one. 
 
 ### Fallback server
-If the mod can't connect to your chosen server it will try the fallback server instead. It does not fall back if the server was reached but returned an error or was slow to respond. In the mod settings you can turn this off, choose the fallback server (Australia by default) and set the fallback delay, which is how long to keep trying to connect before switching (30 seconds by default).
+If the mod can't connect to your chosen server, or the server returns an error or takes too long to respond, it will try the fallback server instead. In the mod settings you can turn this off, choose the fallback server (Australia by default) and set the fallback delay, which is how long to wait for the server to respond before switching (30 seconds by default).
 
 ### Custom Proxy Server
 You can also host your own server. Information is available on the [nicetube repo here](https://github.com/sveken/nicetube) **Note:** The server will need to be public facing if you want none local users to be able to load the videos.
